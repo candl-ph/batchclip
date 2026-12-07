@@ -1,0 +1,69 @@
+name: BatchClip checks and Windows preview
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+      - run: command -v ffmpeg && command -v ffprobe || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - run: cargo +stable fmt --manifest-path clip-core/Cargo.toml --check
+      - run: cargo +stable clippy --locked --manifest-path clip-core/Cargo.toml --all-targets -- -D warnings
+      - run: cargo +stable test --locked --manifest-path clip-core/Cargo.toml -- --include-ignored
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: rustup toolchain install stable --profile minimal
+      - run: npm run tauri -- build --bundles nsis
+      - uses: actions/upload-artifact@v4
+        with:
+          name: batchclip-windows-x64
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+
+  first-preview:
+    if: github.repository == 'candl-ph/batchclip' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [export-test, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: batchclip-windows-x64
+          path: release
+      - name: Publish v0.1.0 once, after both jobs succeed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view v0.1.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
+          shopt -s nullglob
+          cd release
+          installers=(*-setup.exe)
+          test "${#installers[@]}" -eq 1
+          sha256sum -- "${installers[0]}" > SHA256SUMS.txt
+          gh release create v0.1.0 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "BatchClip v0.1.0 · Windows preview" --prerelease \
+            --notes "Unsigned Windows x64 preview. Requires FFmpeg and FFprobe on PATH (with libx264). See the README for setup, format limits and validation details." \
+            "${installers[0]}" SHA256SUMS.txt
